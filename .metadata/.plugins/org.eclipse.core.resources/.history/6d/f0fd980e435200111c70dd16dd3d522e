@@ -1,0 +1,238 @@
+/* USER CODE BEGIN Header */
+/**
+  ******************************************************************************
+  * @file           : main.c
+  * @brief          : WPT 100kHz 纯PI移相闭环控制 (带极安全软启动机制)
+  ******************************************************************************
+  */
+/* USER CODE END Header */
+
+/* Includes ------------------------------------------------------------------*/
+#include "main.h"
+
+/* Private includes ----------------------------------------------------------*/
+/* USER CODE BEGIN Includes */
+
+/* USER CODE END Includes */
+
+/* Private typedef -----------------------------------------------------------*/
+/* USER CODE BEGIN PTD */
+
+/* USER CODE END PTD */
+
+/* Private define ------------------------------------------------------------*/
+/* USER CODE BEGIN PD */
+/* USER CODE END PD */
+
+/* Private macro -------------------------------------------------------------*/
+/* USER CODE BEGIN PM */
+
+/* USER CODE END PM */
+
+/* Private variables ---------------------------------------------------------*/
+ADC_HandleTypeDef hadc1;
+
+TIM_HandleTypeDef htim1;
+TIM_HandleTypeDef htim6;
+
+/* USER CODE BEGIN PV */
+// =========================================================
+// 🚀 闭环控制全局参数 (带极度安全的软启动机制)
+// =========================================================
+
+// --- 1. 电压目标与软启动参数 ---
+float V_target_final = 12.0f;     // 最终你要的真实目标电压: 12V
+float V_target_now = 0.0f;        // 软启动过程中的当前目标电压 (开机从0V慢慢爬升)
+float Soft_Start_Step = 0.005f;   // 软启动步长: 每次中断(10us)加0.005V。爬到12V需要约24毫秒，极其丝滑！
+
+// --- 2. PI 控制器参数 (保守起步防炸机) ---
+float Kp = 0.1f;                  // 比例系数 (误差1V时，瞬间拨动0.1度的移相)
+float Ki = 0.01f;                 // 积分系数 (每10us累加一次，1毫秒累加出1度的移相)
+
+// --- 3. 系统状态变量 (⚠️ 初始值决定了开机瞬间的安全) ---
+float Phase_Shift = 180.0f;       // ⚠️ 极其重要: 初始预置为 180°！(代表零功率状态，绝对安全)
+float integral = 18000.0f;        // ⚠️ 极其重要: 初始预置积分器！(180 / 0.01 = 18000)，保证刚通电时PI算出来的结果稳死在180度
+
+// --- 4. 硬件采样缩放参数 ---
+// 你的真实分压比例是 7.5 / 100
+// 倒推母线电压 V_actual = V_adc * (100 / 7.5) = V_adc * 13.333333f
+float Voltage_Ratio = 13.333333f;
+
+// --- 5. 移相角物理限幅 ---
+float Max_Phase = 180.0f;         // 最大移相角 180° (左右桥臂同相，输出零功率)
+float Min_Phase = 0.0f;           // 最小移相角 0°   (左右桥臂反相，输出最大功率)
+
+/* USER CODE END PV */
+
+/* Private function prototypes -----------------------------------------------*/
+void SystemClock_Config(void);
+static void MX_GPIO_Init(void);
+static void MX_ADC1_Init(void);
+static void MX_TIM1_Init(void);
+static void MX_TIM6_Init(void);
+
+/* USER CODE BEGIN PFP */
+
+/* USER CODE END PFP */
+
+/* Private user code ---------------------------------------------------------*/
+/* USER CODE BEGIN 0 */
+
+/* USER CODE END 0 */
+
+/**
+  * @brief  The application entry point.
+  * @retval int
+  */
+int main(void)
+{
+  /* MCU Configuration--------------------------------------------------------*/
+  HAL_Init();
+  SystemClock_Config();
+
+  /* Initialize all configured peripherals */
+  MX_GPIO_Init();
+  MX_ADC1_Init();
+  MX_TIM1_Init();
+  MX_TIM6_Init();
+
+  /* USER CODE BEGIN 2 */
+  // ==========================================================
+  // 全桥逆变器 发波启动序列
+  // ==========================================================
+
+  // 1. 启动左桥臂 (CH1: PC0, CH1N: PC13)
+  HAL_TIM_PWM_Start(&htim1, TIM_CHANNEL_1);
+  HAL_TIMEx_PWMN_Start(&htim1, TIM_CHANNEL_1);
+
+  // 2. 启动右桥臂 (CH2: PC1, CH2N: PB0)
+  HAL_TIM_PWM_Start(&htim1, TIM_CHANNEL_2);
+  HAL_TIMEx_PWMN_Start(&htim1, TIM_CHANNEL_2);
+
+  // 3. ⭐️ 唤醒“肌肉”：启动 TIM1 更新中断 (这是100kHz逐周期PI控制的心跳！)
+  HAL_TIM_Base_Start_IT(&htim1);
+
+  // 4. 唤醒“大脑”：启动 10kHz 节拍定时器 (为未来移植神经网络预留位)
+  HAL_TIM_Base_Start_IT(&htim6);
+
+  // 5. 睁开“眼睛”：触发第一次 ADC 采样，为控制环路提供第一手数据
+  HAL_ADC_Start(&hadc1);
+  /* USER CODE END 2 */
+
+  /* Infinite loop */
+  /* USER CODE BEGIN WHILE */
+  while (1)
+  {
+    /* USER CODE END WHILE */
+
+    /* USER CODE BEGIN 3 */
+    // 整个 CPU 的算力都集中在下方的中断里高速运转，主循环直接躺平即可
+  }
+  /* USER CODE END 3 */
+}
+
+// ... [由于篇幅限制，此处 CubeMX 自动生成的 SystemClock_Config, MX_GPIO_Init, MX_ADC1_Init, MX_TIM1_Init, MX_TIM6_Init 函数保持你的原样不变，不要修改它们] ...
+
+/* USER CODE BEGIN 4 */
+
+/**
+  * @brief  定时器周期到达回调函数 (核心闭环控制大脑)
+  * @param  htim: 定时器句柄
+  * @retval None
+  */
+void HAL_TIM_PeriodElapsedCallback(TIM_HandleTypeDef *htim)
+{
+  // ==========================================================
+  // ⚡️【100kHz 肌肉层】TIM1 更新中断 (每隔 10 微秒严格执行一次)
+  // 核心任务：读ADC -> 软启动斜坡 -> PI计算 -> 映射刷新CCR
+  // ==========================================================
+  if (htim->Instance == TIM1)
+  {
+      // 【步骤 1：极速感知】 读取上一拍转换完成的 ADC 原始值
+      uint32_t adc_raw = HAL_ADC_GetValue(&hadc1);
+
+      // 马上触发下一次转换，这样下个 10us 中断进来时直接就能读，完全不浪费 CPU 等待
+      HAL_ADC_Start(&hadc1);
+
+      // 【步骤 2：还原物理量】 根据运放板 7.5/100 的缩小网络，反推出母线上的真实高压
+      float V_actual = ((float)adc_raw / 4095.0f) * 3.3f * Voltage_Ratio;
+
+      // 【步骤 3：软启动护航】 目标电压从 0V 慢慢像爬楼梯一样往 12V 爬
+      if (V_target_now < V_target_final) {
+          V_target_now += Soft_Start_Step; // 每次中断往上爬 0.005V
+      } else {
+          V_target_now = V_target_final;   // 爬到12V后死死锁住
+      }
+
+      // 【步骤 4：离散 PI 计算】
+      // 这里的极性很重要：实际电压比目标高 -> error为正 -> PI结果增大 -> 移相角往180度靠拢 -> 降低输出功率！
+      float error = V_actual - V_target_now;
+      integral += error;
+
+      // 🛡️ 防积分饱和保护 (Anti-windup)
+      // 积分器能贡献的最大角度就是 180 度，算满了就不准再加了，防止空载或断路时积分器炸裂
+      float integral_limit = 180.0f / (Ki + 1e-6f);
+      if (integral > integral_limit) integral = integral_limit;
+      if (integral < 0.0f) integral = 0.0f; // 功率不能为负，移相角最小就是0
+
+      // 计算得出最终要求的物理移相角 [0°, 180°]
+      Phase_Shift = (Kp * error) + (Ki * integral);
+
+      // 角度硬限幅，绝不越界
+      if (Phase_Shift > Max_Phase) Phase_Shift = Max_Phase;
+      if (Phase_Shift < Min_Phase) Phase_Shift = Min_Phase;
+
+      // 【步骤 5：寄存器空间映射】
+      // 边沿对齐模式下的神奇魔法：
+      // 当移相角 0°   -> 最大重叠，输出最大功率 -> CCR2 与 CCR1 对齐 = 850
+      // 当移相角 180° -> 毫无重叠，输出零功率   -> CCR2 被推迟到最晚 = 1699 (850+850)
+      uint16_t ccr2_value = 850 + (uint16_t)((Phase_Shift / 180.0f) * 850.0f);
+
+      // 底层寄存器溢出终极保护！如果 CCR2 大于 ARR(1699)，波形将彻底错乱炸机，必须钳制！
+      if (ccr2_value > 1699) ccr2_value = 1699;
+
+      // 【步骤 6：下发指令执行】
+      // 这些值写入后，会在当前周期结束、下个周期开始的瞬间，被定时器的“影子寄存器”无缝加载，实现完美的逐周期控制！
+      TIM1->CCR1 = 850;           // 左桥臂占空比永远锁定在 50% 绝对不动
+      TIM1->CCR2 = ccr2_value;    // 右桥臂占空位点动态偏移，产生实打实的移相！
+  }
+
+  // ==========================================================
+  // 🧠【10kHz 大脑层】TIM6 更新中断 (每隔 100 微秒执行一次)
+  // ==========================================================
+  else if (htim->Instance == TIM6)
+  {
+      // 目前是纯 PI 调试阶段，大脑层留空。
+      // 未来：在这里通过 X-CUBE-AI 调用 TD3 网络，推断出新的 Kp 和 Ki，直接覆盖上面全局变量里的 Kp/Ki！
+  }
+}
+
+/* USER CODE END 4 */
+
+/**
+  * @brief  This function is executed in case of error occurrence.
+  * @retval None
+  */
+void Error_Handler(void)
+{
+  /* USER CODE BEGIN Error_Handler_Debug */
+  __disable_irq();
+  while (1)
+  {
+  }
+  /* USER CODE END Error_Handler_Debug */
+}
+
+#ifdef  USE_FULL_ASSERT
+/**
+  * @brief  Reports the name of the source file and the source line number
+  * where the assert_param error has occurred.
+  */
+void assert_failed(uint8_t *file, uint32_t line)
+{
+  /* USER CODE BEGIN 6 */
+  /* USER CODE END 6 */
+}
+#endif /* USE_FULL_ASSERT */
+
+/************************ (C) COPYRIGHT STMicroelectronics *****END OF FILE****/

@@ -1,0 +1,15 @@
+16:59:40 **** 项目G474配置Debug的增量构建 ****
+make -j24 all 
+arm-none-eabi-gcc "../Core/Src/main.c" -mcpu=cortex-m4 -std=gnu11 -g3 -DUSE_HAL_DRIVER -DSTM32G474xx -DDEBUG -c -I../Core/Inc -I../Drivers/STM32G4xx_HAL_Driver/Inc -I../Drivers/STM32G4xx_HAL_Driver/Inc/Legacy -I../Drivers/CMSIS/Device/ST/STM32G4xx/Include -I../Drivers/CMSIS/Include -O0 -ffunction-sections -fdata-sections -Wall -fstack-usage -fcyclomatic-complexity -MMD -MP -MF"Core/Src/main.d" -MT"Core/Src/main.o" --specs=nano.specs -mfpu=fpv4-sp-d16 -mfloat-abi=hard -mthumb -o "Core/Src/main.o"
+arm-none-eabi-gcc -o "G474.elf" @"objects.list"   -mcpu=cortex-m4 -T"C:\Users\16248\Desktop\drl\G474\STM32G474VETX_FLASH.ld" --specs=nosys.specs -Wl,-Map="G474.map" -Wl,--gc-sections -static --specs=nano.specs -mfpu=fpv4-sp-d16 -mfloat-abi=hard -mthumb -Wl,--start-group -lc -lm -Wl,--end-group
+D:/xiazai/STM32CubeIDE_2.1.1/STM32CubeIDE/plugins/com.st.stm32cube.ide.mcu.externaltools.gnu-tools-for-stm32.14.3.rel1.win32_1.0.100.202602081740/tools/bin/../lib/gcc/arm-none-eabi/14.3.1/../../../../arm-none-eabi/bin/ld.exe: warning: G474.elf has a LOAD segment with RWX permissions
+已结束构建目标： G474.elf
+ 
+arm-none-eabi-size  G474.elf 
+arm-none-eabi-objdump -h -S G474.elf  > "G474.list"
+   text	   data	    bss	    dec	    hex	filename
+  20292	     20	   1828	  22140	   567c	G474.elf
+已结束构建： default.size.stdout
+ 
+已结束构建： G474.list
+ 

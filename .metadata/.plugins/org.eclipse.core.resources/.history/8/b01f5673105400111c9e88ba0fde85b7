@@ -1,0 +1,307 @@
+/* USER CODE BEGIN Header */
+/**
+  ******************************************************************************
+  * @file           : main.c
+  * @brief          : WPT 100kHz 绝对稳定优先版 (超强阻尼、慢速收敛、拒绝震荡)
+  ******************************************************************************
+  */
+/* USER CODE END Header */
+
+/* Includes ------------------------------------------------------------------*/
+#include "main.h"
+
+/* Private variables ---------------------------------------------------------*/
+ADC_HandleTypeDef hadc1;
+TIM_HandleTypeDef htim1;
+
+/* USER CODE BEGIN PV */
+
+// =========================================================
+// 系统参数
+// =========================================================
+float V_target_final = 12.0f;
+float V_target_now   = 0.0f;
+
+// 100kHz频率下，降低步进，让软启动慢一点爬升 (约 120ms 平稳升至 12V)
+float Soft_Start_Step = 0.001f;
+
+// 🎯 极度保守的强阻尼参数（大幅压低，以牺牲速度换取绝对不震荡）
+float Kp = 0.05f;
+float Ki = 15.0f;
+
+// PI状态
+float integral = 0.0f;
+
+// 移相角指令 (0度 = 0功率，180度 = 满功率)
+float Phase_Shift = 0.0f;
+
+// ADC分压比
+float Voltage_Ratio = 13.333333f;
+
+// 移相角限幅
+float Max_Phase = 180.0f;
+float Min_Phase = 0.0f;
+
+// ADC变量
+uint32_t adc_raw = 0;
+float V_actual = 0.0f;
+float V_actual_filtered = 0.0f;
+
+// 🎯 增强低通滤波深度 (从0.1降到0.05)，强制洗掉 200kHz 开关整流纹波毛刺
+float EMA_alpha = 0.05f;
+
+/* USER CODE END PV */
+
+/* Private function prototypes -----------------------------------------------*/
+void SystemClock_Config(void);
+static void MX_GPIO_Init(void);
+static void MX_ADC1_Init(void);
+static void MX_TIM1_Init(void);
+
+int main(void)
+{
+  HAL_Init();
+  SystemClock_Config();
+  MX_GPIO_Init();
+  MX_ADC1_Init();
+  MX_TIM1_Init();
+
+  // ==========================================================
+  // 强开 NVIC
+  // ==========================================================
+  HAL_NVIC_SetPriority(TIM1_UP_TIM16_IRQn, 0, 0);
+  HAL_NVIC_EnableIRQ(TIM1_UP_TIM16_IRQn);
+
+  // ==========================================================
+  // 开启连续转换模式，让ADC在硬件后台自己跑
+  // ==========================================================
+  HAL_ADC_Start(&hadc1);
+
+  // ==========================================================
+  // 启动输出比较 (OC) 翻转模式 + 死区
+  // ==========================================================
+  HAL_TIM_OC_Start(&htim1, TIM_CHANNEL_1);
+  HAL_TIMEx_OCN_Start(&htim1, TIM_CHANNEL_1);
+
+  HAL_TIM_OC_Start(&htim1, TIM_CHANNEL_2);
+  HAL_TIMEx_OCN_Start(&htim1, TIM_CHANNEL_2);
+
+  // 启动 TIM1 中断 (200kHz 底层翻转中断)
+  HAL_TIM_Base_Start_IT(&htim1);
+
+  while (1)
+  {
+    // 所有算力交给 100kHz 中断
+  }
+}
+
+void SystemClock_Config(void)
+{
+  RCC_OscInitTypeDef RCC_OscInitStruct = {0};
+  RCC_ClkInitTypeDef RCC_ClkInitStruct = {0};
+  RCC_PeriphCLKInitTypeDef PeriphClkInit = {0};
+
+  HAL_PWREx_ControlVoltageScaling(PWR_REGULATOR_VOLTAGE_SCALE1_BOOST);
+
+  RCC_OscInitStruct.OscillatorType = RCC_OSCILLATORTYPE_HSI;
+  RCC_OscInitStruct.HSIState = RCC_HSI_ON;
+  RCC_OscInitStruct.HSICalibrationValue = RCC_HSICALIBRATION_DEFAULT;
+  RCC_OscInitStruct.PLL.PLLState = RCC_PLL_ON;
+  RCC_OscInitStruct.PLL.PLLSource = RCC_PLLSOURCE_HSI;
+  RCC_OscInitStruct.PLL.PLLM = RCC_PLLM_DIV4;
+  RCC_OscInitStruct.PLL.PLLN = 85;
+  RCC_OscInitStruct.PLL.PLLP = RCC_PLLP_DIV2;
+  RCC_OscInitStruct.PLL.PLLQ = RCC_PLLQ_DIV2;
+  RCC_OscInitStruct.PLL.PLLR = RCC_PLLR_DIV2;
+  if (HAL_RCC_OscConfig(&RCC_OscInitStruct) != HAL_OK) { Error_Handler(); }
+
+  RCC_ClkInitStruct.ClockType = RCC_CLOCKTYPE_HCLK | RCC_CLOCKTYPE_SYSCLK | RCC_CLOCKTYPE_PCLK1 | RCC_CLOCKTYPE_PCLK2;
+  RCC_ClkInitStruct.SYSCLKSource = RCC_SYSCLKSOURCE_PLLCLK;
+  RCC_ClkInitStruct.AHBCLKDivider = RCC_SYSCLK_DIV1;
+  RCC_ClkInitStruct.APB1CLKDivider = RCC_HCLK_DIV1;
+  RCC_ClkInitStruct.APB2CLKDivider = RCC_HCLK_DIV1;
+  if (HAL_RCC_ClockConfig(&RCC_ClkInitStruct, FLASH_LATENCY_4) != HAL_OK) { Error_Handler(); }
+
+  PeriphClkInit.PeriphClockSelection = RCC_PERIPHCLK_ADC12;
+  PeriphClkInit.Adc12ClockSelection = RCC_ADC12CLKSOURCE_SYSCLK;
+  if (HAL_RCCEx_PeriphCLKConfig(&PeriphClkInit) != HAL_OK) { Error_Handler(); }
+}
+
+static void MX_ADC1_Init(void)
+{
+  ADC_MultiModeTypeDef multimode = {0};
+  ADC_ChannelConfTypeDef sConfig = {0};
+
+  hadc1.Instance = ADC1;
+  hadc1.Init.ClockPrescaler = ADC_CLOCK_SYNC_PCLK_DIV4;
+  hadc1.Init.Resolution = ADC_RESOLUTION_12B;
+  hadc1.Init.DataAlign = ADC_DATAALIGN_RIGHT;
+  hadc1.Init.ScanConvMode = ADC_SCAN_DISABLE;
+  hadc1.Init.EOCSelection = ADC_EOC_SINGLE_CONV;
+  hadc1.Init.LowPowerAutoWait = DISABLE;
+
+  hadc1.Init.ContinuousConvMode = ENABLE; // 连续转换模式
+
+  hadc1.Init.NbrOfConversion = 1;
+  hadc1.Init.DiscontinuousConvMode = DISABLE;
+  hadc1.Init.ExternalTrigConv = ADC_SOFTWARE_START;
+  hadc1.Init.ExternalTrigConvEdge = ADC_EXTERNALTRIGCONVEDGE_NONE;
+  hadc1.Init.DMAContinuousRequests = DISABLE;
+  hadc1.Init.Overrun = ADC_OVR_DATA_OVERWRITTEN;
+  hadc1.Init.OversamplingMode = DISABLE;
+  if (HAL_ADC_Init(&hadc1) != HAL_OK) { Error_Handler(); }
+
+  multimode.Mode = ADC_MODE_INDEPENDENT;
+  if (HAL_ADCEx_MultiModeConfigChannel(&hadc1, &multimode) != HAL_OK) { Error_Handler(); }
+
+  sConfig.Channel = ADC_CHANNEL_1;
+  sConfig.Rank = ADC_REGULAR_RANK_1;
+  sConfig.SamplingTime = ADC_SAMPLETIME_92CYCLES_5;
+  sConfig.SingleDiff = ADC_SINGLE_ENDED;
+  sConfig.OffsetNumber = ADC_OFFSET_NONE;
+  sConfig.Offset = 0;
+  if (HAL_ADC_ConfigChannel(&hadc1, &sConfig) != HAL_OK) { Error_Handler(); }
+}
+
+static void MX_TIM1_Init(void)
+{
+  TIM_ClockConfigTypeDef sClockSourceConfig = {0};
+  TIM_MasterConfigTypeDef sMasterConfig = {0};
+  TIM_OC_InitTypeDef sConfigOC = {0};
+  TIM_BreakDeadTimeConfigTypeDef sBreakDeadTimeConfig = {0};
+
+  htim1.Instance = TIM1;
+  htim1.Init.Prescaler = 0;
+  htim1.Init.CounterMode = TIM_COUNTERMODE_UP;
+  htim1.Init.Period = 849; // 170MHz / 850 = 200kHz
+  htim1.Init.ClockDivision = TIM_CLOCKDIVISION_DIV1;
+  htim1.Init.RepetitionCounter = 0;
+  htim1.Init.AutoReloadPreload = TIM_AUTORELOAD_PRELOAD_ENABLE;
+  if (HAL_TIM_Base_Init(&htim1) != HAL_OK) { Error_Handler(); }
+
+  sClockSourceConfig.ClockSource = TIM_CLOCKSOURCE_INTERNAL;
+  if (HAL_TIM_ConfigClockSource(&htim1, &sClockSourceConfig) != HAL_OK) { Error_Handler(); }
+  if (HAL_TIM_OC_Init(&htim1) != HAL_OK) { Error_Handler(); }
+
+  sMasterConfig.MasterOutputTrigger = TIM_TRGO_RESET;
+  sMasterConfig.MasterOutputTrigger2 = TIM_TRGO2_RESET;
+  sMasterConfig.MasterSlaveMode = TIM_MASTERSLAVEMODE_DISABLE;
+  if (HAL_TIMEx_MasterConfigSynchronization(&htim1, &sMasterConfig) != HAL_OK) { Error_Handler(); }
+
+  sConfigOC.OCMode = TIM_OCMODE_TOGGLE;
+  sConfigOC.OCPolarity = TIM_OCPOLARITY_HIGH;
+  sConfigOC.OCNPolarity = TIM_OCNPOLARITY_HIGH;
+  sConfigOC.OCFastMode = TIM_OCFAST_DISABLE;
+  sConfigOC.OCIdleState = TIM_OCIDLESTATE_RESET;
+  sConfigOC.OCNIdleState = TIM_OCNIDLESTATE_RESET;
+
+  // 左臂固定固定基准
+  sConfigOC.Pulse = 0;
+  if (HAL_TIM_OC_ConfigChannel(&htim1, &sConfigOC, TIM_CHANNEL_1) != HAL_OK) { Error_Handler(); }
+
+  // 右臂动态改变脉冲位置
+  sConfigOC.Pulse = 1;
+  if (HAL_TIM_OC_ConfigChannel(&htim1, &sConfigOC, TIM_CHANNEL_2) != HAL_OK) { Error_Handler(); }
+
+  // 死区维持 441ns 保护硬件
+  sBreakDeadTimeConfig.OffStateRunMode = TIM_OSSR_DISABLE;
+  sBreakDeadTimeConfig.OffStateIDLEMode = TIM_OSSI_DISABLE;
+  sBreakDeadTimeConfig.LockLevel = TIM_LOCKLEVEL_OFF;
+  sBreakDeadTimeConfig.DeadTime = 75;
+  sBreakDeadTimeConfig.BreakState = TIM_BREAK_DISABLE;
+  sBreakDeadTimeConfig.AutomaticOutput = TIM_AUTOMATICOUTPUT_DISABLE;
+  if (HAL_TIMEx_ConfigBreakDeadTime(&htim1, &sBreakDeadTimeConfig) != HAL_OK) { Error_Handler(); }
+
+  HAL_TIM_MspPostInit(&htim1);
+
+  // 预装载使能
+  TIM1->CCMR1 |= TIM_CCMR1_OC1PE | TIM_CCMR1_OC2PE;
+}
+
+static void MX_GPIO_Init(void)
+{
+  GPIO_InitTypeDef GPIO_InitStruct = {0};
+  __HAL_RCC_GPIOA_CLK_ENABLE();
+
+  GPIO_InitStruct.Pin = GPIO_PIN_15;
+  GPIO_InitStruct.Mode = GPIO_MODE_OUTPUT_PP;
+  GPIO_InitStruct.Pull = GPIO_NOPULL;
+  GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_VERY_HIGH;
+  HAL_GPIO_Init(GPIOA, &GPIO_InitStruct);
+}
+
+/**
+* @brief 100kHz中断控制核心 (绝对稳定优先配置)
+*/
+void HAL_TIM_PeriodElapsedCallback(TIM_HandleTypeDef *htim)
+{
+  if (htim->Instance == TIM1)
+  {
+    static uint8_t pi_tick = 0;
+    pi_tick = !pi_tick;
+
+    if (pi_tick)
+    {
+      HAL_GPIO_TogglePin(GPIOA, GPIO_PIN_15);
+
+      // 1. 极速读取寄存器
+      adc_raw = ADC1->DR;
+
+      // 2. 深度低通滤波换算
+      V_actual = ((float)adc_raw / 4095.0f) * 3.3f * Voltage_Ratio;
+      V_actual_filtered = (1.0f - EMA_alpha) * V_actual_filtered + EMA_alpha * V_actual;
+
+      // 3. 极慢速平稳软启动
+      if (V_target_now < V_target_final) {
+        V_target_now += Soft_Start_Step;
+      } else {
+        V_target_now = V_target_final;
+      }
+
+      // 4. 控制量计算方向：error = -V_target_now + V_actual_filtered
+      float error = -V_target_now + V_actual_filtered;
+
+      // 🎯 核心防震荡机制：软启动结束后，只要在 11.7V ~ 12.3V 范围内，将反馈误差瞬间归零
+      if (V_target_now >= V_target_final)
+      {
+        if (V_actual_filtered >= 11.7f && V_actual_filtered <= 12.3f)
+        {
+          error = 0.0f; // 硬性切断扰动波纹对比例项和积分项的无谓骚扰
+        }
+      }
+
+      // 5. 积分累加并严格控制积分上限，防止大冲击导致的饱和震荡
+      integral += error;
+
+      float integral_limit = 3.0f; // 🎯 强烈收紧积分钳位，不给积分器攒能量的机会
+      if (integral > integral_limit)  integral = integral_limit;
+      if (integral < -integral_limit) integral = -integral_limit;
+
+      float u = (Kp * error) + (Ki * integral);
+      Phase_Shift = u;
+
+      if (Phase_Shift > Max_Phase) Phase_Shift = Max_Phase;
+      if (Phase_Shift < Min_Phase) Phase_Shift = Min_Phase;
+
+      // 6. 映射移相周期
+      uint16_t ccr2_value = (uint16_t)((Phase_Shift / 180.0f) * 849.0f);
+      if (ccr2_value < 1) ccr2_value = 1;
+      if (ccr2_value > 849) ccr2_value = 849;
+
+      // 7. 🎯 终极阻尼限制：将单拍 CCR 的变化率死死卡在 ±1 个时钟节拍！
+      // 这意味着不管外界怎么变，逆变桥的移相波形只能像蜗牛一样极其平缓地挪动，物理上绝对无法发生高频抖动
+      static uint16_t ccr2_prev = 1;
+      if (ccr2_value > ccr2_prev + 1) ccr2_value = ccr2_prev + 1;
+      if (ccr2_value < ccr2_prev - 1) ccr2_value = ccr2_prev - 1;
+      ccr2_prev = ccr2_value;
+
+      TIM1->CCR2 = ccr2_value;
+    }
+  }
+}
+
+void Error_Handler(void)
+{
+  __disable_irq();
+  while (1) { }
+}
